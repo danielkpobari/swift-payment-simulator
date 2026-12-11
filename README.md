@@ -37,7 +37,7 @@ NGN Wallet (GTBank Nigeria)
     │
     │  pacs.008 (ISO 20022 credit transfer)
     ▼
-Citibank USD Hub (CITIVUS33)   ← correspondent bank
+Citibank USD Hub (CITIUS33)   ← correspondent bank
     │
     │  pacs.008
     ▼
@@ -86,22 +86,49 @@ payment, Citibank debits that nostro account. This simulator tracks those balanc
 and debits them on every payment hop.
 
 ### FX Engine
-Payments are converted through a two-leg chain:
+Payments are priced through a two-leg chain at the **mid-market** rate:
 ```
 Source Currency → USD (intermediate) → Target Currency
 ```
-Each conversion applies a ±2% random fluctuation on top of the base rate to simulate
-live market conditions. Rates themselves drift ±1% every 5 seconds via a scheduler.
+The customer rate is the mid rate minus a 0.5% spread. A quote (`POST /api/fx/quote`) locks
+that rate for 30 seconds and can be used once, so the rate the customer sees is the rate they get.
+Mid rates drift ±1% every 5 seconds with mean reversion towards their starting values.
+Amounts are rounded to each currency's minor units with banker's rounding (HALF_EVEN).
+
+### Fees and charge bearer
+The sender bank fee is 1.5% + USD 2 (converted into the source currency). Who pays
+the correspondents depends on the charge bearer, as in real SWIFT payments:
+
+| Option | ISO `ChrgBr` | Customer pays | Intermediaries |
+|---|---|---|---|
+| `OUR` | `DEBT` | amount + fee + USD 15 surcharge | take nothing, beneficiary gets the full converted amount |
+| `SHA` (default) | `SHAR` | amount + fee | each deducts USD 10 (in the target currency) |
+| `BEN` | `CRED` | amount only; fee comes out of it | each deducts USD 10 |
 
 ### Compliance Engine (AML Simulation)
-Every payment is checked before processing:
-- **Sanctions screening** — sender name checked against a blacklist
-- **AML threshold** — amounts over 10,000 are flagged and rejected
+Every payment is screened before any money moves:
+- **Sanctions, exact match** on sender or receiver (names normalised, company suffixes dropped) → `REJECTED` (RR04)
+- **Sanctions, fuzzy match** (similarity ≥ 0.85, e.g. a misspelling) → `ON_HOLD`
+- **AML threshold**: USD equivalent over 10,000 → `ON_HOLD` (amounts are compared in USD, not raw NGN)
+- **Velocity**: 5+ payments from one sender within 10 minutes → `ON_HOLD`
+
+Held payments wait for a compliance officer: `POST /api/compliance/{id}/release` or `/reject`.
 
 ### Settlement Engine
-Real cross-border payments settle on T+1 or T+2 (next business day or two days later).
-This is simulated with a 5-second async delay after which the transaction status
-changes from `PENDING` to `SETTLED`.
+Accepted payments are `PENDING`. A scheduler hands each one to the beneficiary bank after
+5 seconds. The beneficiary bank either credits the customer (pacs.002 `ACCC` → `SETTLED`) or,
+5% of the time, rejects it (pacs.002 `RJCT AC04`, closed account) and everything is unwound.
+Payments accepted after the 15:00 cut-off, or at a weekend, get the next business day as value date.
+
+### Ledger
+Every money movement is posted as a balanced double-entry journal: customer debit, fee income,
+each bank's FX position, nostro/vostro legs per hop, suspense while funds are in flight, and the
+final beneficiary credit. Rejections and recalls post mirror-image reversal journals, so a failed
+payment nets to zero on every account.
+
+### Treasury
+When a nostro falls below 25% of its target balance, treasury funds it back up to target from
+the liquidity pool of that currency, and the movement is posted to the ledger.
 
 ### Arbitrage Engine
 Triangular arbitrage is when you exploit rate inconsistencies across three currencies
@@ -118,36 +145,34 @@ where the profit exceeds 0.1%.
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                    REST API Layer                    │
-│              CrossBorderController                   │
-└──────────────────────┬──────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────┐
-│              SAGA Orchestrator                       │
-│              CrossBorderService                      │
-└──┬──────────┬──────────┬──────────┬─────────────────┘
-   │          │          │          │
-   ▼          ▼          ▼          ▼
-Compliance  FxService  Liquidity  FeeService
-Service               Service
-   │
-   ▼
-IsoMessageBuilder  →  pacs.008 XML
-   │
-   ▼
-SwiftNetworkService  →  pacs.008 + pacs.002 per hop
-   │                    NostroVostroService (debit accounts)
-   ▼
-SettlementService  →  async T+1/T+2 delay → SETTLED
-   │
-   ▼
-CrossBorderTxnRepository  →  H2 Database
-
-Parallel:
-ArbitrageEngine    →  scans every 5s  →  ArbitrageRepository
-FxService          →  drifts rates every 5s
-RateStreamService  →  broadcasts rates every 2s via WebSocket → Dashboard
+┌──────────────────────────────────────────────────────────────┐
+│                       REST API Layer                         │
+│        CrossBorderController  +  ApiExceptionHandler         │
+└──────────────────────────────┬───────────────────────────────┘
+                               │
+┌──────────────────────────────▼───────────────────────────────┐
+│                CrossBorderService (orchestrator)             │
+│  idempotency → route → quote/fees → compliance → execute     │
+└──┬─────────────┬──────────────┬──────────────┬───────────────┘
+   ▼             ▼              ▼              ▼
+RoutingService  QuoteService   ComplianceService  FeeService
+(BFS over       (FxService)    (sanctions, AML,
+ nostro graph)                  velocity)
+                               │
+                 execute, hop by hop (one DB transaction):
+                 NostroVostroService  lock + debit nostro
+                 LedgerService        balanced journals
+                 IsoMessageBuilder    pacs.008 / pacs.002
+                 SwiftNetworkService  message store
+                 ReversalService      unwind on AM04
+                               │
+SimulationJobs (scheduler):
+  every 1s   SettlementService  → pacs.002 ACCC → SETTLED  (or RJCT AC04 → unwind)
+  every 10s  LiquidityService   → treasury nostro top-ups
+  every 5s   FxService          → rate drift
+ArbitrageEngine    → scans every 5s
+RateStreamService  → /topic/rates every 2s
+PaymentEventPublisher → /topic/payments (and Kafka when enabled), after commit
 ```
 
 ---
@@ -159,36 +184,45 @@ src/main/java/com/baghadom/cross_border_payment_simulator/
 │
 ├── config/
 │   ├── WebSocketConfig.java        STOMP WebSocket broker setup
-│   └── KafkaConfig.java            Placeholder (Kafka ready when broker available)
+│   ├── SchedulingConfig.java       Enables background jobs (sim.scheduling.enabled)
+│   └── KafkaConfig.java            Payment-events topic when sim.kafka.enabled=true
 │
 ├── controller/
 │   └── CrossBorderController.java  All REST endpoints
 │
-├── dto/
-│   ├── CrossBorderRequest.java     Incoming payment request body
-│   └── CrossBorderResponse.java    Payment response with ISO message + SWIFT hops
+├── dto/                            CrossBorderRequest/Response, QuoteRequest, RecallRequest
 │
 ├── entity/
-│   ├── CrossBorderTxn.java         Payment transaction record
+│   ├── CrossBorderTxn.java         Payment: amounts, route, status, UETR, value date
+│   ├── FxQuote.java                Firm, single-use FX quote
+│   ├── LedgerEntry.java            Double-entry ledger line
 │   ├── FxRate.java                 Currency pair rate (e.g. NGN_USD)
-│   ├── LiquidityPool.java          Per-currency liquidity balance
+│   ├── LiquidityPool.java          Treasury reserve per currency
 │   ├── Bank.java                   Bank node with BIC, country, home currency
-│   ├── NostroVostroAccount.java    Correspondent account between two banks
-│   ├── SwiftMessage.java           ISO 20022 message record per hop
+│   ├── NostroVostroAccount.java    Correspondent account (also a routing edge)
+│   ├── SwiftMessage.java           ISO 20022 message per hop, in order
 │   └── ArbitrageOpportunity.java   Detected triangular arbitrage window
 │
-├── repository/                     Spring Data JPA repositories (one per entity)
+├── exception/                      PaymentException + ApiExceptionHandler (JSON errors)
+├── repository/                     Spring Data JPA repositories, with FOR UPDATE locks
+├── util/                           ChargeBearer (OUR/SHA/BEN ↔ DEBT/SHAR/CRED), Iban (mod-97)
 │
 ├── service/
-│   ├── CrossBorderService.java     SAGA orchestrator — main payment pipeline
-│   ├── FxService.java              FX conversion + rate fluctuation scheduler
-│   ├── FeeService.java             1.5% + $2 flat fee calculation
-│   ├── LiquidityService.java       Checks currency pool has enough balance
-│   ├── ComplianceService.java      AML threshold + sanctions blacklist
-│   ├── IsoMessageBuilder.java      Generates pacs.008, pacs.002, camt.056 XML
-│   ├── SwiftNetworkService.java    Routes payment through correspondent chain
-│   ├── NostroVostroService.java    Debits/credits nostro accounts per hop
-│   ├── SettlementService.java      Async settlement with T+1/T+2 delay
+│   ├── CrossBorderService.java     Orchestrator: send, execute, holds, recall
+│   ├── RoutingService.java         Shortest correspondent chain from the nostro graph
+│   ├── QuoteService.java           Firm quotes: spread, fee, converted amount
+│   ├── FxService.java              Mid rates, USD-pivot cross rates, rounding, drift
+│   ├── FeeService.java             Sender fee and intermediary charges by charge bearer
+│   ├── ComplianceService.java      Sanctions (exact + fuzzy), AML in USD, velocity
+│   ├── NostroVostroService.java    Locked debits/credits of correspondent accounts
+│   ├── LedgerService.java          Balanced journals, reversals, trial balance
+│   ├── IsoMessageBuilder.java      pacs.008, pacs.002, camt.056, camt.029 XML
+│   ├── SwiftNetworkService.java    Message store per transaction
+│   ├── SettlementService.java      Beneficiary bank answer, value dates
+│   ├── ReversalService.java        Unwinds nostro debits and ledger
+│   ├── LiquidityService.java       Treasury top-ups from liquidity pools
+│   ├── PaymentEventPublisher.java  WebSocket / Kafka status events
+│   ├── SimulationJobs.java         Scheduler for settlement, treasury, rates
 │   ├── ArbitrageEngine.java        Triangular arbitrage scanner
 │   └── RateStreamService.java      WebSocket rate broadcaster (every 2s)
 │
@@ -205,6 +239,8 @@ src/main/java/com/baghadom/cross_border_payment_simulator/
 | Language | Java 17 |
 | Database | H2 (in-memory) |
 | ORM | Spring Data JPA + Hibernate 6 |
+| Validation | Jakarta Bean Validation |
+| Events | WebSocket; Kafka optional (spring-kafka) |
 | Real-time | Spring WebSocket (STOMP over SockJS) |
 | Messaging standard | ISO 20022 (hand-crafted XML) |
 | Build tool | Maven |
@@ -234,6 +270,16 @@ mvnw.cmd spring-boot:run        # Windows
 ```
 
 Or run `CrossBorderPaymentSimulatorApplication.java` directly from IntelliJ.
+
+### Run the tests
+
+```bash
+./mvnw test
+```
+
+`PaymentFlowTests` runs the full flows against the seeded network with background jobs off:
+routing, FX and fee arithmetic, ISO XML, ledger balance, AML holds, sanctions, AM04 unwinding,
+settlement, recall, quotes, idempotency and validation errors.
 
 The app starts on **http://localhost:8080**
 
@@ -265,10 +311,11 @@ Open **http://localhost:8080** in your browser.
 │                         │  Amount / Source / Target CCY     │
 │                         │  [Send Payment →]                 │
 ├─────────────────────────┴────────────────────────────────────┤
-│  [Transactions] [SWIFT Route] [Nostro/Vostro] [Arbitrage]   │
+│  [Transactions] [SWIFT Route] [Ledger] [Nostro] [Arbitrage] │
 │                                                              │
-│  Transactions tab: live table, auto-refreshes every 6s      │
-│  SWIFT Route tab:  select a txn → see hop chain + XML msgs  │
+│  Transactions tab: live table + Recall / Release / Reject   │
+│  SWIFT Route tab:  hop chain; click a message for its XML   │
+│  Ledger tab:       double-entry postings of the txn         │
 │  Nostro/Vostro tab: account balances (red = low balance)    │
 │  Arbitrage tab:    detected opportunities with profit %     │
 └──────────────────────────────────────────────────────────────┘
@@ -280,22 +327,25 @@ Open **http://localhost:8080** in your browser.
 2. Select Sender BIC — the originating bank (e.g. `GTBINGLA` for GTBank Nigeria)
 3. Select Receiver BIC — the destination bank (e.g. `BARCGB22` for Barclays UK)
 4. Enter Amount (e.g. `5000`)
-5. Set Source Currency to `NGN`, Target Currency to `GBP`
-6. Click **Send Payment →**
-7. The response box shows the converted amount, fee, FX rate, and the full pacs.008 XML
-8. Switch to the **SWIFT Route** tab, select the transaction, and see every hop
+5. Set Source Currency to `NGN`, Target Currency to `GBP`, and who pays the charges
+6. Click **Send Payment →** (each click sends a fresh `Idempotency-Key`)
+7. The response box shows debit, fee, rate, converted and credited amounts, route and value date
+8. Switch to the **SWIFT Route** tab, select the transaction, see every hop, click a message for its XML
+9. The status moves from `PENDING` to `SETTLED` (or `REJECTED AC04`) by itself after ~5 seconds;
+   payments over USD 10,000 show `ON_HOLD` with Release / Reject buttons
 
 ---
 
 ## REST API Reference
 
-Base URL: `http://localhost:8080/api`
+Base URL: `http://localhost:8080/api`. Errors are JSON: `{"code": "...", "message": "..."}`.
 
 ### Send a cross-border payment
 
 ```
 POST /api/cross-border/send
 Content-Type: application/json
+Idempotency-Key: 6f1c...            (optional; a retry with the same key returns the original payment)
 ```
 
 Request body:
@@ -304,157 +354,191 @@ Request body:
   "sender": "Alice",
   "receiver": "Bob",
   "senderBic": "GTBINGLA",
-  "receiverBic": "BARCGB22",
-  "amount": 5000,
+  "receiverBic": "DEUTDEDB",
+  "amount": 500000,
   "sourceCurrency": "NGN",
-  "targetCurrency": "GBP"
+  "targetCurrency": "EUR",
+  "chargeBearer": "SHA",
+  "quoteId": null,
+  "creditorAccount": "DE89370400440532013000",
+  "purposeCode": "SUPP",
+  "remittanceInfo": "Invoice 1042"
 }
 ```
+Only the first seven fields are required. BICs must be 8 or 11 characters; an account that looks
+like an IBAN must pass the mod-97 check.
 
-Response:
+Response (`200` in flight, `202` on hold, `422` rejected):
 ```json
 {
   "txnId": "3f2a1b4c-...",
+  "uetr": "3f2a1b4c-...",
   "status": "PENDING",
-  "convertedAmount": 2.54,
-  "fee": 77.00,
-  "fxRate": 0.000508,
+  "chargeBearer": "SHA",
+  "debitAmount": 510576.00,
+  "fee": 10576.00,
+  "fxRate": 0.0005950100,
+  "convertedAmount": 297.50,
+  "intermediaryCharges": 9.20,
+  "creditedAmount": 288.30,
+  "valueDate": "2026-12-11",
+  "route": ["GTBINGLA>CITIUS33:USD", "CITIUS33>DEUTDEDB:EUR"],
+  "replayed": false,
   "isoMessage": "<?xml version=\"1.0\"...pacs.008...",
   "swiftHops": [
-    { "messageType": "pacs.008", "senderBic": "GTBINGLA", "receiverBic": "CITIVUS33", "status": "SENT" },
-    { "messageType": "pacs.002", "senderBic": "CITIVUS33", "receiverBic": "GTBINGLA", "status": "ACSP" },
-    { "messageType": "pacs.008", "senderBic": "CITIVUS33", "receiverBic": "BARCGB22", "status": "SENT" },
-    { "messageType": "pacs.002", "senderBic": "BARCGB22",  "receiverBic": "CITIVUS33", "status": "ACSP" }
+    { "seq": 1, "messageType": "pacs.008", "senderBic": "GTBINGLA", "receiverBic": "CITIUS33", "currency": "USD", "status": "SENT" },
+    { "seq": 2, "messageType": "pacs.002", "senderBic": "CITIUS33", "receiverBic": "GTBINGLA", "status": "ACSP" },
+    { "seq": 3, "messageType": "pacs.008", "senderBic": "CITIUS33", "receiverBic": "DEUTDEDB", "currency": "EUR", "status": "SENT" },
+    { "seq": 4, "messageType": "pacs.002", "senderBic": "DEUTDEDB", "receiverBic": "CITIUS33", "status": "ACSP" }
   ]
 }
 ```
 
-After ~5 seconds the transaction status changes to `SETTLED` in the database.
-
----
+About 5 seconds later the beneficiary bank answers with pacs.002 `ACCC` and the status becomes `SETTLED`.
 
 ### Other endpoints
 
 | Method | Endpoint | Description |
 |---|---|---|
+| `POST` | `/api/fx/quote` | Firm quote `{amount, sourceCurrency, targetCurrency, chargeBearer}`, valid 30s, single use |
+| `GET` | `/api/cross-border/{txnId}` | One payment with its messages |
+| `POST` | `/api/cross-border/{txnId}/recall` | camt.056 recall `{reason: DUPL\|CUST\|FRAD\|TECH\|UPAY}` |
+| `GET` | `/api/routes?from=GTBINGLA&to=DEUTDEDB&currency=EUR` | Preview the correspondent route |
+| `GET` | `/api/compliance/holds` | Payments waiting for review |
+| `POST` | `/api/compliance/{txnId}/release` | Release a hold (payment executes) |
+| `POST` | `/api/compliance/{txnId}/reject` | Reject a hold |
+| `GET` | `/api/ledger/{txnId}` | Ledger entries of a payment |
+| `GET` | `/api/ledger/trial-balance` | Debits, credits and net per account and currency |
+| `GET` | `/api/liquidity` | Treasury liquidity pools |
 | `GET` | `/api/transactions` | All payment transactions |
 | `GET` | `/api/rates` | All current FX rates |
 | `GET` | `/api/banks` | All banks in the network |
 | `GET` | `/api/nostro` | All nostro/vostro accounts |
-| `GET` | `/api/nostro/{bic}` | Accounts for a specific bank BIC |
+| `GET` | `/api/nostro/{bic}` | Accounts owned by a bank |
 | `GET` | `/api/arbitrage` | Last 20 arbitrage opportunities |
-| `GET` | `/api/swift/{txnId}` | All SWIFT messages for a transaction |
+| `GET` | `/api/swift/{txnId}` | All SWIFT messages for a transaction, in order |
 
----
+WebSocket (STOMP over SockJS at `/ws`): `/topic/rates` and `/topic/payments`.
 
-### Compliance test cases
+### Test cases to try
 
-```json
-// Triggers AML flag (amount > 10,000)
-{ "sender": "Alice", "amount": 15000, ... }
-
-// Triggers sanctions block
-{ "sender": "sanctioned_user", "amount": 100, ... }
-```
-
-Both return a 500 with the reason. In production these would return 422 with a
-structured error body — the compliance engine is intentionally simple here.
+| Request | Result |
+|---|---|
+| `"sender": "sanctioned_user"` | `422`, `REJECTED`, RR04 sanctions match |
+| `"receiver": "Darkwater Tradin"` | `202`, `ON_HOLD`, possible sanctions match |
+| `"amount": 15000, "sourceCurrency": "USD"` | `202`, `ON_HOLD`, AML threshold |
+| `"amount": 50000, "sourceCurrency": "NGN"` | `200`, `PENDING` (about USD 32) |
+| USD 5,000,000 from `CITIUS33` to `BARCGB22` in GBP, then release | `REJECTED`, AM04: nostro too small, everything refunded |
+| `"targetCurrency": "USD"` to `BARCGB22` | `422`, `NO_ROUTE` (Barclays is reachable only in GBP) |
+| `"senderBic": "CITIVUS33"` | `400`, `VALIDATION_FAILED` (9-character BIC) |
+| Recall a `PENDING` payment | camt.056 → camt.029 `CNCL`, `CANCELLED`, funds returned |
+| Recall a `SETTLED` payment | camt.029 `RJCR` (CUST), payment stands |
 
 ---
 
 ## ISO 20022 Messages
 
-Every payment generates a `pacs.008.001.08` stored on the transaction record.
-Every SWIFT hop generates a `pacs.008` (instruction) and `pacs.002` (status ACK).
+| Message | When |
+|---|---|
+| `pacs.008.001.08` | One per hop, with that hop's amount and currency. The first hop's is stored on the transaction. |
+| `pacs.002.001.10` | Status from the receiving bank of each hop (`ACSP`), from the beneficiary bank (`ACCC` / `RJCT AC04`), or a liquidity rejection (`RJCT AM04`) |
+| `camt.056.001.08` | Recall (cancellation request) |
+| `camt.029.001.09` | Answer to the recall (`CNCL` or `RJCR`) |
 
-### pacs.008 example (abbreviated)
+Identifiers respect the 35-character limit, every message carries the UETR (gpi tracking id),
+text is XML-escaped and IBANs go in `<IBAN>`.
+
+### pacs.008 example (abbreviated, first hop)
 
 ```xml
-<?xml version="1.0" encoding="UTF-8"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
   <FIToFICstmrCdtTrf>
     <GrpHdr>
-      <MsgId>a1b2c3d4-...</MsgId>
-      <CreDtTm>2026-04-03T04:00:00+01:00</CreDtTm>
+      <MsgId>MSG4F1A...</MsgId>
+      <CreDtTm>2026-12-11T14:00:00+01:00</CreDtTm>
       <NbOfTxs>1</NbOfTxs>
-      <SttlmInf>
-        <SttlmMtd>INDA</SttlmMtd>
-      </SttlmInf>
+      <SttlmInf><SttlmMtd>INDA</SttlmMtd></SttlmInf>
     </GrpHdr>
     <CdtTrfTxInf>
       <PmtId>
-        <EndToEndId>E2E-3f2a1b4c</EndToEndId>
-        <TxId>3f2a1b4c-...</TxId>
+        <InstrId>TX19C2E...</InstrId>
+        <EndToEndId>E2E7B30...</EndToEndId>
+        <TxId>TX19C2E...</TxId>
+        <UETR>3f2a1b4c-...</UETR>
       </PmtId>
-      <IntrBkSttlmAmt Ccy="GBP">2.54</IntrBkSttlmAmt>
-      <IntrBkSttlmDt>2026-04-03</IntrBkSttlmDt>
-      <ChrgBr>SHA</ChrgBr>
+      <IntrBkSttlmAmt Ccy="USD">323.38</IntrBkSttlmAmt>
+      <IntrBkSttlmDt>2026-12-11</IntrBkSttlmDt>
+      <InstdAmt Ccy="NGN">500000</InstdAmt>
+      <XchgRate>0.00065</XchgRate>
+      <ChrgBr>SHAR</ChrgBr>
       <InstgAgt><FinInstnId><BICFI>GTBINGLA</BICFI></FinInstnId></InstgAgt>
-      <InstdAgt><FinInstnId><BICFI>BARCGB22</BICFI></FinInstnId></InstdAgt>
-      <Dbtr><Nm>Alice</Nm></Dbtr>
+      <InstdAgt><FinInstnId><BICFI>CITIUS33</BICFI></FinInstnId></InstdAgt>
+      <IntrmyAgt1><FinInstnId><BICFI>CITIUS33</BICFI></FinInstnId></IntrmyAgt1>
+      <Dbtr><Nm>Alice</Nm><PstlAdr><Ctry>NG</Ctry></PstlAdr></Dbtr>
       <DbtrAcct><Id><Othr><Id>ACC-ALICE</Id></Othr></Id></DbtrAcct>
       <DbtrAgt><FinInstnId><BICFI>GTBINGLA</BICFI></FinInstnId></DbtrAgt>
-      <CdtrAgt><FinInstnId><BICFI>BARCGB22</BICFI></FinInstnId></CdtrAgt>
-      <Cdtr><Nm>Bob</Nm></Cdtr>
-      <CdtrAcct><Id><Othr><Id>ACC-BOB</Id></Othr></Id></CdtrAcct>
+      <CdtrAgt><FinInstnId><BICFI>DEUTDEDB</BICFI></FinInstnId></CdtrAgt>
+      <Cdtr><Nm>Bob</Nm><PstlAdr><Ctry>DE</Ctry></PstlAdr></Cdtr>
+      <CdtrAcct><Id><IBAN>DE89370400440532013000</IBAN></Id></CdtrAcct>
+      <Purp><Cd>SUPP</Cd></Purp>
+      <RmtInf><Ustrd>Invoice 1042</Ustrd></RmtInf>
     </CdtTrfTxInf>
   </FIToFICstmrCdtTrf>
 </Document>
 ```
 
-### pacs.002 TxSts codes used
+### Status and reason codes used
 
 | Code | Meaning |
 |---|---|
-| `ACSP` | Accepted, Settlement In Process |
-| `ACCP` | Accepted, Compliance Passed |
+| `ACSP` | Accepted, settlement in process |
+| `ACCC` | Accepted, credited to the creditor's account |
 | `RJCT` | Rejected |
-| `PDNG` | Pending |
+| `AM04` | Insufficient funds (nostro could not cover the hop) |
+| `AC04` | Closed account (beneficiary bank rejection) |
+| `RR04` | Regulatory reason (sanctions) |
+| `CNCL` / `RJCR` | Recall accepted / rejected |
 
 ---
 
 ## Payment Flow — Step by Step
 
-Here is exactly what happens when you POST to `/api/cross-border/send`:
+Here is what happens when you POST to `/api/cross-border/send`. Steps 1–7 run in one database
+transaction; a business rejection is recorded and returned, not rolled back.
 
 ```
-1. COMPLIANCE CHECK
-   └─ Is sender on sanctions list? → reject
-   └─ Is amount > 10,000? → flag for AML review
+1. IDEMPOTENCY
+   └─ Same Idempotency-Key as an earlier request? → return that payment (replayed: true)
 
-2. FX CONVERSION LEG 1
-   └─ Convert NGN → USD using NGN_USD rate + ±2% market fluctuation
+2. ROUTE
+   └─ Breadth-first search over the nostro accounts (owner can pay correspondent in currency)
+   └─ Last leg must settle in the target currency, e.g. GTBINGLA → CITIUS33 (USD) → DEUTDEDB (EUR)
+   └─ No route → 422 NO_ROUTE
 
-3. LIQUIDITY CHECK
-   └─ Does the USD liquidity pool have enough balance?
-   └─ If not → reject with "Insufficient liquidity"
+3. QUOTE AND FEES
+   └─ Use the firm quote (quoteId) or price now: mid rate via USD, minus 0.5% spread
+   └─ Sender fee = 1.5% + USD 2; charge bearer decides who pays what
 
-4. FX CONVERSION LEG 2
-   └─ Convert USD → GBP using USD_GBP rate + ±2% fluctuation
+4. INTERMEDIARY CHARGES
+   └─ SHA/BEN: USD 10 per intermediary, deducted from the amount in flight
 
-5. FEE CALCULATION
-   └─ Fee = (amount × 1.5%) + $2 flat
+5. COMPLIANCE
+   └─ Exact sanctions match → REJECTED      Fuzzy match / AML / velocity → ON_HOLD
 
-6. PERSIST TRANSACTION
-   └─ Save to cross_border_txn table with status = PENDING
-
-7. BUILD ISO 20022 pacs.008
-   └─ Full XML with EndToEndId = txnId, all mandatory fields
-   └─ Stored on the transaction record
-
-8. SWIFT NETWORK ROUTING
-   └─ Resolve correspondent path: GTBINGLA → CITIVUS33 → BARCGB22
+6. EXECUTE (hop by hop, all route accounts locked FOR UPDATE in a fixed order)
+   └─ Ledger: debit customer, credit fee income and FX position
    └─ For each hop:
-       a. Debit sender's nostro account at next bank
-       b. Emit pacs.008 (instruction) → saved to swift_message table
-       c. Emit pacs.002 ACSP (ACK) → saved to swift_message table
+       a. pacs.008 with this hop's amount and currency
+       b. Debit the nostro; if it can't cover it → pacs.002 RJCT AM04, unwind, REJECTED
+       c. Ledger: nostro/vostro legs, funds to the next bank's suspense
+       d. pacs.002 ACSP from the next bank
+       e. Intermediary takes its charge, passes the rest on
 
-9. ASYNC SETTLEMENT (background thread)
-   └─ Wait 5 seconds (simulates T+1/T+2)
-   └─ Update transaction status → SETTLED
+7. RESPOND  → status PENDING, settle after 5s
 
-10. RETURN RESPONSE
-    └─ txnId, status, convertedAmount, fee, fxRate, isoMessage, swiftHops[]
+8. SETTLEMENT (scheduler)
+   └─ Beneficiary bank: pacs.002 ACCC, credit customer → SETTLED
+   └─ or pacs.002 RJCT AC04 → unwind nostros and ledger → REJECTED
 ```
 
 ---
@@ -469,35 +553,33 @@ The following data is loaded automatically on every startup from `data.sql`:
 |---|---|---|---|
 | `GTBINGLA` | Guaranty Trust Bank | Nigeria | NGN |
 | `ZENITHNG` | Zenith Bank | Nigeria | NGN |
-| `CITIVUS33` | Citibank N.A. (USD Hub) | United States | USD |
+| `CITIUS33` | Citibank N.A. (USD Hub) | United States | USD |
 | `CHASUS33` | JPMorgan Chase | United States | USD |
 | `BARCGB22` | Barclays Bank UK | United Kingdom | GBP |
 | `HSBCGB2L` | HSBC UK | United Kingdom | GBP |
 | `DEUTDEDB` | Deutsche Bank | Germany | EUR |
 | `BNPAFRPP` | BNP Paribas | France | EUR |
 
+The Citibank BIC was `CITIVUS33` (9 characters, not a valid BIC); it is now `CITIUS33`.
+
 ### FX Rates (starting values, drift every 5s)
 
 | Pair | Rate |
 |---|---|
 | NGN_USD | 0.00065 |
+| USD_NGN | 1538.0 |
 | USD_GBP | 0.79 |
 | USD_EUR | 0.92 |
 | EUR_GBP | 0.86 |
 | GBP_USD | 1.265 |
 | EUR_USD | 1.087 |
 
-### Nostro/Vostro Accounts
+### Correspondent accounts (routing edges)
 
-| Owner | Correspondent | Currency | Balance |
-|---|---|---|---|
-| GTBINGLA | CITIVUS33 | USD | $2,000,000 |
-| GTBINGLA | BARCGB22 | GBP | £1,000,000 |
-| ZENITHNG | CHASUS33 | USD | $1,500,000 |
-| CITIVUS33 | BARCGB22 | GBP | £3,000,000 |
-| CITIVUS33 | DEUTDEDB | EUR | €2,500,000 |
-| CHASUS33 | HSBCGB2L | GBP | £2,000,000 |
-| BARCGB22 | BNPAFRPP | EUR | €1,800,000 |
+Twenty accounts connect every bank: Nigerian banks reach the US hubs in USD (GTBank also has a
+direct GBP line to Barclays), the US hubs hold GBP/EUR lines in Europe, USD lines with each other
+and NGN lines in Nigeria, and the European banks hold USD lines back to the hubs. See `data.sql`
+or `GET /api/nostro` for the full list. Each account's starting balance is also its treasury target.
 
 ---
 
@@ -508,12 +590,29 @@ All config lives in `src/main/resources/application.properties`:
 ```properties
 # H2 in-memory database (resets on every restart)
 spring.datasource.url=jdbc:h2:mem:paymentdb;DB_CLOSE_DELAY=-1
-spring.jpa.hibernate.ddl-auto=create-drop
+spring.h2.console.enabled=true      # http://localhost:8080/h2-console, user sa, blank password
 
-# H2 web console (useful for inspecting tables)
-spring.h2.console.enabled=true
-# Access at: http://localhost:8080/h2-console
-# JDBC URL: jdbc:h2:mem:paymentdb  |  User: sa  |  Password: (blank)
+# Simulation knobs
+sim.scheduling.enabled=true         # background jobs (tests turn this off)
+sim.fx.spread=0.005
+sim.fx.quote-ttl-seconds=30
+sim.fees.percentage=0.015
+sim.fees.flat-usd=2
+sim.fees.our-surcharge-usd=15
+sim.fees.intermediary-usd=10
+sim.compliance.aml-threshold-usd=10000
+sim.compliance.fuzzy-threshold=0.85
+sim.compliance.velocity-max=5
+sim.compliance.velocity-window-minutes=10
+sim.settlement.delay-seconds=5
+sim.settlement.failure-rate=0.05    # share of payments the beneficiary bank rejects
+sim.settlement.cutoff=15:00
+sim.treasury.topup-trigger=0.25
+
+# Kafka (optional): publish payment status events
+sim.kafka.enabled=false
+sim.kafka.topic=payment-events
+spring.kafka.bootstrap-servers=localhost:9092
 ```
 
 To persist data across restarts, change the datasource to a file-based H2:
@@ -522,27 +621,19 @@ spring.datasource.url=jdbc:h2:file:./paymentdb
 spring.jpa.hibernate.ddl-auto=update
 ```
 
-To run on a different port:
-```properties
-server.port=9090
-```
-
 ---
 
 ## Known Limitations
 
-These are intentional simplifications for a simulator — not bugs:
+These are intentional simplifications for a simulator:
 
 | Limitation | Real-world equivalent |
 |---|---|
-| AML threshold is a hard number (10,000) | Real AML uses ML models + transaction history |
-| Sanctions list is hardcoded | Real systems query OFAC/UN/EU sanctions APIs |
-| FX rates are seeded and drift randomly | Real rates come from Reuters/Bloomberg feeds |
-| Settlement delay is a fixed 5s sleep | Real T+1/T+2 involves cut-off times and RTGS |
-| Nostro balances don't replenish | Real banks top up nostro accounts via treasury ops |
+| AML is rules only (threshold, velocity) | Real AML adds ML models and customer risk profiles |
+| Sanctions list is a short fictional list | Real systems screen against OFAC/UN/EU/HMT lists |
+| FX rates are seeded and drift randomly | Real rates come from market data feeds |
+| Settlement takes seconds; cut-off only affects the value date | Real settlement runs through RTGS cycles |
+| Rejections are unwound in place | Real returns travel back as pacs.004 |
+| XML is checked for well-formedness, not against the official XSDs | CBPR+ usage guidelines and XSD validation |
 | No authentication or authorisation | Production systems use OAuth2 / mTLS |
-| H2 is in-memory (data lost on restart) | Production uses PostgreSQL / Oracle |
-| Kafka is stubbed out | Can be re-enabled when a broker is available |
-| Account IDs are generated from names | Real systems use IBANs |
-#   s w i f t - p a y m e n t - s i m u l a t o r  
- 
+| H2 is in-memory (data lost on restart) | Production uses PostgreSQL / Oracle with migrations |

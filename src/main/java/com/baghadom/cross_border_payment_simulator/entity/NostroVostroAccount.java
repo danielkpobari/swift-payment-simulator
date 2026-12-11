@@ -5,6 +5,11 @@ import lombok.Data;
 import java.math.BigDecimal;
 import java.util.UUID;
 
+/**
+ * One correspondent account: ownerBic's money held at correspondentBic.
+ * It is a NOSTRO in the owner's books and a VOSTRO in the correspondent's books;
+ * the same row serves both views.
+ */
 @Entity
 @Table(name = "nostro_vostro_account")
 @Data
@@ -14,12 +19,15 @@ public class NostroVostroAccount {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    private String ownerBic;        // bank that owns this account
-    private String correspondentBic; // bank where the account is held
+    private String ownerBic;          // bank that owns the funds
+    private String correspondentBic;  // bank where the account is held
     private String currency;
+
+    @Column(precision = 19, scale = 2)
     private BigDecimal balance;
 
-    // NOSTRO = "our account at their bank" (from ownerBic perspective)
-    // VOSTRO = "their account at our bank" (from correspondentBic perspective)
-    private String accountType; // NOSTRO or VOSTRO
+    @Column(precision = 19, scale = 2)
+    private BigDecimal targetBalance; // treasury tops the account back up to this level
+
+    private String accountType;       // NOSTRO (owner's perspective)
 }

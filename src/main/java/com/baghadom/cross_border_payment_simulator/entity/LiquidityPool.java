@@ -12,5 +12,6 @@ public class LiquidityPool {
     @Id
     private String currency;
 
+    @Column(precision = 21, scale = 2)
     private BigDecimal availableBalance;
 }
