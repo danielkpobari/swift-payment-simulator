@@ -26,6 +26,8 @@ INSERT INTO liquidity_pool (currency, available_balance) VALUES ('NGN', 20000000
 -- =====================
 INSERT INTO bank (bic, name, country, currency) VALUES ('GTBINGLA', 'Guaranty Trust Bank',       'Nigeria',        'NGN');
 INSERT INTO bank (bic, name, country, currency) VALUES ('ZENITHNG', 'Zenith Bank',                'Nigeria',        'NGN');
+INSERT INTO bank (bic, name, country, currency) VALUES ('FCMBNGLA', 'First City Monument Bank',   'Nigeria',        'NGN');
+INSERT INTO bank (bic, name, country, currency) VALUES ('ABNGNGLA', 'Access Bank',                'Nigeria',        'NGN');
 INSERT INTO bank (bic, name, country, currency) VALUES ('CITIUS33', 'Citibank N.A. (USD Hub)',    'United States',  'USD');
 INSERT INTO bank (bic, name, country, currency) VALUES ('CHASUS33', 'JPMorgan Chase',             'United States',  'USD');
 INSERT INTO bank (bic, name, country, currency) VALUES ('BARCGB22', 'Barclays Bank UK',           'United Kingdom', 'GBP');
@@ -44,6 +46,10 @@ INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, b
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'GTBINGLA', 'BARCGB22', 'GBP', 1000000.00, 1000000.00, 'NOSTRO');
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'ZENITHNG', 'CHASUS33', 'USD', 1500000.00, 1500000.00, 'NOSTRO');
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'ZENITHNG', 'CITIUS33', 'USD',  750000.00,  750000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'FCMBNGLA', 'CITIUS33', 'USD', 1200000.00, 1200000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'FCMBNGLA', 'CHASUS33', 'USD',  800000.00,  800000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'ABNGNGLA', 'CITIUS33', 'USD', 1800000.00, 1800000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'ABNGNGLA', 'CHASUS33', 'USD', 1000000.00, 1000000.00, 'NOSTRO');
 
 -- US hubs: GBP and EUR lines into Europe, USD lines to each other, NGN lines into Nigeria
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CITIUS33', 'BARCGB22', 'GBP', 3000000.00, 3000000.00, 'NOSTRO');
@@ -56,6 +62,8 @@ INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, b
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CHASUS33', 'HSBCGB2L', 'GBP', 2000000.00, 2000000.00, 'NOSTRO');
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CHASUS33', 'BNPAFRPP', 'EUR', 1500000.00, 1500000.00, 'NOSTRO');
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CHASUS33', 'ZENITHNG', 'NGN', 400000000.00, 400000000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CITIUS33', 'FCMBNGLA', 'NGN', 300000000.00, 300000000.00, 'NOSTRO');
+INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'CHASUS33', 'ABNGNGLA', 'NGN', 350000000.00, 350000000.00, 'NOSTRO');
 
 -- European banks: lines to each other and USD lines back to the US hubs
 INSERT INTO nostro_vostro_account (id, owner_bic, correspondent_bic, currency, balance, target_balance, account_type) VALUES (RANDOM_UUID(), 'BARCGB22', 'BNPAFRPP', 'EUR', 1800000.00, 1800000.00, 'NOSTRO');

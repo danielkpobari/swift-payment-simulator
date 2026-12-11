@@ -60,7 +60,7 @@ SWIFT (Society for Worldwide Interbank Financial Telecommunication) is the messa
 network banks use to instruct each other to move money. Banks are identified by a
 BIC (Bank Identifier Code), e.g. `BARCGB22` = Barclays, Great Britain.
 
-This simulator models 8 banks across 4 countries connected in a correspondent topology.
+This simulator models 10 banks across 4 countries connected in a correspondent topology.
 
 ### ISO 20022
 The global standard for financial messaging XML. Three message types are implemented:
@@ -553,6 +553,8 @@ The following data is loaded automatically on every startup from `data.sql`:
 |---|---|---|---|
 | `GTBINGLA` | Guaranty Trust Bank | Nigeria | NGN |
 | `ZENITHNG` | Zenith Bank | Nigeria | NGN |
+| `FCMBNGLA` | First City Monument Bank | Nigeria | NGN |
+| `ABNGNGLA` | Access Bank | Nigeria | NGN |
 | `CITIUS33` | Citibank N.A. (USD Hub) | United States | USD |
 | `CHASUS33` | JPMorgan Chase | United States | USD |
 | `BARCGB22` | Barclays Bank UK | United Kingdom | GBP |
@@ -576,7 +578,7 @@ The Citibank BIC was `CITIVUS33` (9 characters, not a valid BIC); it is now `CIT
 
 ### Correspondent accounts (routing edges)
 
-Twenty accounts connect every bank: Nigerian banks reach the US hubs in USD (GTBank also has a
+Twenty-six accounts connect every bank: Nigerian banks reach the US hubs in USD (GTBank also has a
 direct GBP line to Barclays), the US hubs hold GBP/EUR lines in Europe, USD lines with each other
 and NGN lines in Nigeria, and the European banks hold USD lines back to the hubs. See `data.sql`
 or `GET /api/nostro` for the full list. Each account's starting balance is also its treasury target.
